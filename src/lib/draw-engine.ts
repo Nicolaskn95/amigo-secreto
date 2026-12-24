@@ -18,6 +18,20 @@ export interface EngineRule {
   targetFamilyId?: string | null;
 }
 
+export interface EnginePastDraw {
+  edition: number;
+  drawerId: string;
+  receiverId: string;
+}
+
+export interface DrawHistoryResult {
+  /** Regras cadastradas + pares das edições anteriores que continuam bloqueados */
+  rules: EngineRule[];
+  totalEditions: number;
+  /** Quantas edições (das mais antigas) foram liberadas por falta de combinação possível */
+  relaxedEditions: number;
+}
+
 export interface ViabilityReport {
   isValid: boolean;
   reason?: string;
@@ -145,6 +159,56 @@ export function hasValidCompleteAssignment(
   }
 
   return true;
+}
+
+/**
+ * Acrescenta às regras o bloqueio "não tirar de novo quem já tirou em edições anteriores".
+ *
+ * Se não houver combinação possível bloqueando todo o histórico, libera edições inteiras a partir
+ * da mais antiga, só até existir uma. As regras cadastradas pelo admin nunca são relaxadas: se elas
+ * sozinhas já forem impossíveis, o histórico inteiro é liberado e o diagnóstico aponta as regras.
+ *
+ * Pode ser recalculado a cada sorteio: como `pickWithReRoll` só aceita escolhas que mantêm os
+ * restantes viáveis, uma edição bloqueada no início nunca precisa ser liberada no meio do jogo.
+ */
+export function applyDrawHistory(
+  participants: EngineParticipant[],
+  rules: EngineRule[],
+  pastDraws: EnginePastDraw[]
+): DrawHistoryResult {
+  const editionsOldestFirst = [
+    ...new Set(pastDraws.map((d) => d.edition)),
+  ].sort((a, b) => a - b);
+  const totalEditions = editionsOldestFirst.length;
+
+  const remainingDrawers = participants.filter((p) => !p.hasDrawn);
+  const remainingReceivers = participants.filter((p) => !p.drawnByParticipantId);
+
+  for (let relaxed = 0; relaxed < totalEditions; relaxed++) {
+    const oldestBlocked = editionsOldestFirst[relaxed];
+    const candidateRules: EngineRule[] = [
+      ...rules,
+      ...pastDraws
+        .filter((d) => d.edition >= oldestBlocked)
+        .map((d) => ({
+          scope: "PARTICIPANT_TO_PARTICIPANT" as const,
+          sourceParticipantId: d.drawerId,
+          targetParticipantId: d.receiverId,
+        })),
+    ];
+
+    if (
+      hasValidCompleteAssignment(
+        remainingDrawers,
+        remainingReceivers,
+        candidateRules
+      )
+    ) {
+      return { rules: candidateRules, totalEditions, relaxedEditions: relaxed };
+    }
+  }
+
+  return { rules, totalEditions, relaxedEditions: totalEditions };
 }
 
 /**

@@ -2,14 +2,20 @@ import mongoose from "mongoose";
 import { connectDB } from "./mongodb";
 import { AppError, hashPin, verifyPin } from "./auth";
 import {
+  applyDrawHistory,
   pickWithReRoll,
+  type DrawHistoryResult,
   type EngineParticipant,
+  type EnginePastDraw,
   type EngineRule,
 } from "./draw-engine";
 import { EventModel } from "@/models/Event";
 import { FamilyModel } from "@/models/Family";
 import { ParticipantModel, type ParticipantDoc } from "@/models/Participant";
-import { RestrictionRuleModel } from "@/models/RestrictionRule";
+import {
+  RestrictionRuleModel,
+  type RestrictionRuleDoc,
+} from "@/models/RestrictionRule";
 
 export interface GiftItemDTO {
   id: string;
@@ -62,6 +68,54 @@ function mapRevealedFriend(
     familyId: chosenDoc.familyId.toString(),
     familyName: family?.name || "Família",
     familyColor: family?.color || "#e11d48",
+  };
+}
+
+/**
+ * Converte os documentos do banco para os tipos do motor, já aplicando o histórico de edições.
+ * Usado tanto pelo sorteio quanto pelo painel, para que o diagnóstico exibido seja o mesmo do sorteio.
+ */
+export function buildEngineInput(
+  participants: ParticipantDoc[],
+  rules: RestrictionRuleDoc[]
+): { participants: EngineParticipant[] } & DrawHistoryResult {
+  const engineParticipants: EngineParticipant[] = participants.map((p) => ({
+    id: p._id.toString(),
+    familyId: p.familyId.toString(),
+    name: p.name,
+    hasDrawn: Boolean(p.hasDrawn),
+    drawnParticipantId: p.drawnParticipantId
+      ? p.drawnParticipantId.toString()
+      : null,
+    drawnByParticipantId: p.drawnByParticipantId
+      ? p.drawnByParticipantId.toString()
+      : null,
+  }));
+
+  const engineRules: EngineRule[] = rules.map((r) => ({
+    scope: r.scope,
+    sourceParticipantId: r.sourceParticipantId
+      ? r.sourceParticipantId.toString()
+      : null,
+    sourceFamilyId: r.sourceFamilyId ? r.sourceFamilyId.toString() : null,
+    targetParticipantId: r.targetParticipantId
+      ? r.targetParticipantId.toString()
+      : null,
+    targetFamilyId: r.targetFamilyId ? r.targetFamilyId.toString() : null,
+  }));
+
+  // Integrantes criados antes do histórico não possuem o campo pastDraws
+  const pastDraws: EnginePastDraw[] = participants.flatMap((p) =>
+    (p.pastDraws ?? []).map((d) => ({
+      edition: d.edition,
+      drawerId: p._id.toString(),
+      receiverId: d.participantId.toString(),
+    }))
+  );
+
+  return {
+    participants: engineParticipants,
+    ...applyDrawHistory(engineParticipants, engineRules, pastDraws),
   };
 }
 
@@ -158,35 +212,12 @@ export async function executeParticipantDraw(params: {
         }
 
         // 3. Converte para tipos do motor e executa sorteio + re-roll automático + anti-deadlock
-        const engineParticipants: EngineParticipant[] = participants.map((p) => ({
-          id: p._id.toString(),
-          familyId: p.familyId.toString(),
-          name: p.name,
-          hasDrawn: Boolean(p.hasDrawn),
-          drawnParticipantId: p.drawnParticipantId
-            ? p.drawnParticipantId.toString()
-            : null,
-          drawnByParticipantId: p.drawnByParticipantId
-            ? p.drawnByParticipantId.toString()
-            : null,
-        }));
-
-        const engineRules: EngineRule[] = rules.map((r) => ({
-          scope: r.scope,
-          sourceParticipantId: r.sourceParticipantId
-            ? r.sourceParticipantId.toString()
-            : null,
-          sourceFamilyId: r.sourceFamilyId ? r.sourceFamilyId.toString() : null,
-          targetParticipantId: r.targetParticipantId
-            ? r.targetParticipantId.toString()
-            : null,
-          targetFamilyId: r.targetFamilyId ? r.targetFamilyId.toString() : null,
-        }));
+        const engineInput = buildEngineInput(participants, rules);
 
         const { chosen, reRollCount } = pickWithReRoll(
           participantId,
-          engineParticipants,
-          engineRules
+          engineInput.participants,
+          engineInput.rules
         );
 
         const chosenDoc = participants.find(
@@ -401,6 +432,103 @@ export async function resetPinAndRevealDraw(params: {
   };
 }
 
+/**
+ * Encerra a edição atual e abre a próxima no mesmo evento: guarda quem tirou quem no histórico
+ * (para não repetir) e zera sorteio, presentes e PINs, voltando à 1ª Rodada.
+ */
+export async function startNewEdition(eventId: string): Promise<number> {
+  if (!mongoose.Types.ObjectId.isValid(eventId)) {
+    throw new AppError("Evento inválido.", 400);
+  }
+
+  await connectDB();
+  const session = await mongoose.startSession();
+  try {
+    return await session.withTransaction(
+      async () => {
+        // Mesmo lock transacional do sorteio: serializa com sorteios e cliques simultâneos
+        const event = await EventModel.findOneAndUpdate(
+          { _id: eventId },
+          { $inc: { drawSequence: 1 } },
+          { returnDocument: "after", session }
+        );
+        if (!event) throw new AppError("Evento não encontrado.", 404);
+
+        const participants = await ParticipantModel.find({ eventId: event._id })
+          .session(session)
+          .lean();
+
+        if (participants.length === 0) {
+          throw new AppError("Este sorteio ainda não tem integrantes.", 409);
+        }
+
+        const pendingCount = participants.filter(
+          (p) => !p.hasDrawn || !p.drawnParticipantId
+        ).length;
+        if (pendingCount > 0) {
+          throw new AppError(
+            `A edição atual ainda não terminou: falta(m) ${pendingCount} integrante(s) sortear. Conclua o sorteio antes de começar uma nova edição.`,
+            409,
+            "EDITION_NOT_FINISHED"
+          );
+        }
+
+        const finishedEdition = event.edition || 1;
+
+        await ParticipantModel.bulkWrite(
+          participants.map((p) => ({
+            updateOne: {
+              filter: { _id: p._id },
+              update: {
+                $push: {
+                  pastDraws: {
+                    edition: finishedEdition,
+                    participantId: p.drawnParticipantId!,
+                    drawnAt: p.drawnAt ?? null,
+                  },
+                },
+                $set: {
+                  hasDrawn: false,
+                  drawnParticipantId: null,
+                  drawnByParticipantId: null,
+                  reRollCount: 0,
+                  drawnAt: null,
+                  giftHint: "",
+                  giftItems: [],
+                  giftsTotal: 0,
+                  pinHash: null,
+                },
+              },
+            },
+          })),
+          { session }
+        );
+
+        await EventModel.updateOne(
+          { _id: event._id },
+          {
+            $set: {
+              edition: finishedEdition + 1,
+              status: "active",
+              currentRound: "round1_gifts",
+            },
+          },
+          { session }
+        );
+
+        return finishedEdition + 1;
+      },
+      {
+        readPreference: "primary",
+        readConcern: { level: "snapshot" },
+        writeConcern: { w: "majority" },
+      }
+    );
+  } finally {
+    await session.endSession();
+  }
+}
+
 export async function resetAllEventDraws(eventId: string): Promise<void> {
   if (!mongoose.Types.ObjectId.isValid(eventId)) {
     throw new AppError("Evento inválido.", 400);
@@ -422,6 +550,7 @@ export async function resetAllEventDraws(eventId: string): Promise<void> {
         if (!event) throw new AppError("Evento não encontrado.", 404);
 
         // Reinicia apenas o sorteio da Rodada 2, preservando os links/presentes cadastrados na Rodada 1!
+        // O sorteio descartado não entra em pastDraws (só startNewEdition registra histórico).
         await ParticipantModel.updateMany(
           { eventId: event._id },
           {

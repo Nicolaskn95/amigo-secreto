@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
+  applyDrawHistory,
   pickWithReRoll,
   validateEventViability,
   type EngineParticipant,
+  type EnginePastDraw,
   type EngineRule,
 } from "@/lib/draw-engine";
 
@@ -146,5 +148,105 @@ describe("Motor de Sorteio, Re-roll e Anti-Deadlock", () => {
     const report = validateEventViability(participants, impossibleRules);
     expect(report.isValid).toBe(false);
     expect(report.reason).toBeTruthy();
+  });
+});
+
+/** Joga uma edição inteira em ordem aleatória, recalculando o histórico a cada sorteio como em produção */
+function playEdition(
+  edition: number,
+  participants: EngineParticipant[],
+  rules: EngineRule[],
+  pastDraws: EnginePastDraw[]
+): { draws: EnginePastDraw[]; relaxedAtStart: number } {
+  const state = participants.map((p) => ({ ...p }));
+  const relaxedAtStart = applyDrawHistory(state, rules, pastDraws).relaxedEditions;
+  const draws: EnginePastDraw[] = [];
+
+  for (const person of [...state].sort(() => Math.random() - 0.5)) {
+    const history = applyDrawHistory(state, rules, pastDraws);
+    // O bloqueio nunca pode afrouxar no meio do jogo
+    expect(history.relaxedEditions).toBeLessThanOrEqual(relaxedAtStart);
+
+    const { chosen } = pickWithReRoll(person.id, state, history.rules);
+    person.hasDrawn = true;
+    person.drawnParticipantId = chosen.id;
+    state.find((p) => p.id === chosen.id)!.drawnByParticipantId = person.id;
+    draws.push({ edition, drawerId: person.id, receiverId: chosen.id });
+  }
+
+  return { draws, relaxedAtStart };
+}
+
+const pairKeys = (draws: EnginePastDraw[]) =>
+  draws.map((d) => `${d.drawerId}->${d.receiverId}`).sort();
+
+describe("Histórico: não repetir quem já tirou em edições anteriores", () => {
+  it("nunca repete um par das edições que continuam bloqueadas, em várias edições seguidas", () => {
+    const { participants, rules } = createBaseScenario();
+
+    for (let run = 0; run < 100; run++) {
+      let pastDraws: EnginePastDraw[] = [];
+
+      for (let edition = 1; edition <= 5; edition++) {
+        const { draws, relaxedAtStart } = playEdition(
+          edition,
+          participants,
+          rules,
+          pastDraws
+        );
+
+        const blocked = new Set(
+          pairKeys(pastDraws.filter((d) => d.edition > relaxedAtStart))
+        );
+        expect(pairKeys(draws).filter((k) => blocked.has(k))).toEqual([]);
+
+        // Regras do admin continuam valendo mesmo quando o histórico é liberado
+        expect(pairKeys(draws)).not.toContain("f2_mae->f2_pai");
+        expect(pairKeys(draws)).not.toContain("f2_filho->f2_pai");
+        expect(new Set(draws.map((d) => d.receiverId)).size).toBe(5);
+
+        if (edition === 2) expect(relaxedAtStart).toBe(0);
+        pastDraws = [...pastDraws, ...draws];
+      }
+    }
+  });
+
+  it("quando os pares se esgotam, libera só a edição mais antiga", () => {
+    // Com 3 pessoas só existem 2 sorteios possíveis, então a 3ª edição obrigatoriamente repete a 1ª
+    const participants: EngineParticipant[] = ["a", "b", "c"].map((id) => ({
+      id,
+      familyId: "fam",
+      name: id,
+      hasDrawn: false,
+      drawnParticipantId: null,
+      drawnByParticipantId: null,
+    }));
+
+    const first = playEdition(1, participants, [], []);
+    const second = playEdition(2, participants, [], first.draws);
+    expect(second.relaxedAtStart).toBe(0);
+
+    const past = [...first.draws, ...second.draws];
+    expect(applyDrawHistory(participants, [], past)).toMatchObject({
+      totalEditions: 2,
+      relaxedEditions: 1,
+    });
+
+    const third = playEdition(3, participants, [], past);
+    expect(pairKeys(third.draws)).toEqual(pairKeys(first.draws));
+  });
+
+  it("não esconde regras que já são impossíveis sem o histórico", () => {
+    const { participants } = createBaseScenario();
+    const impossibleRules: EngineRule[] = ["fam1", "fam2"].map((fam) => ({
+      scope: "FAMILY_TO_FAMILY",
+      sourceFamilyId: fam,
+      targetFamilyId: fam,
+    }));
+    const past = [{ edition: 1, drawerId: "f1_ana", receiverId: "f2_pai" }];
+
+    const history = applyDrawHistory(participants, impossibleRules, past);
+    expect(history.rules).toEqual(impossibleRules);
+    expect(validateEventViability(participants, history.rules).isValid).toBe(false);
   });
 });

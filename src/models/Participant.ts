@@ -32,6 +32,27 @@ const GiftItemSchema = new Schema(
   { _id: true }
 );
 
+// Quem este integrante tirou em cada edição já encerrada do sorteio
+const PastDrawSchema = new Schema(
+  {
+    edition: {
+      type: Number,
+      required: true,
+      min: 1,
+    },
+    participantId: {
+      type: Schema.Types.ObjectId,
+      ref: "Participant",
+      required: true,
+    },
+    drawnAt: {
+      type: Date,
+      default: null,
+    },
+  },
+  { _id: false }
+);
+
 const ParticipantSchema = new Schema(
   {
     eventId: {
@@ -95,6 +116,10 @@ const ParticipantSchema = new Schema(
       type: Date,
       default: null,
     },
+    pastDraws: {
+      type: [PastDrawSchema],
+      default: [],
+    },
   },
   { timestamps: true }
 );
@@ -133,6 +158,7 @@ if (
   existingParticipantModel &&
   (!existingParticipantModel.schema.path("giftItems") ||
     !existingParticipantModel.schema.path("giftsTotal") ||
+    !existingParticipantModel.schema.path("pastDraws") ||
     !existingGiftSubschema?.path("optionGroup"))
 ) {
   mongoose.deleteModel("Participant");

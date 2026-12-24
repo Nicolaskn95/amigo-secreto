@@ -8,12 +8,12 @@ import {
   handleApiError,
   requireAdmin,
 } from "@/lib/auth";
+import { validateEventViability } from "@/lib/draw-engine";
 import {
-  validateEventViability,
-  type EngineParticipant,
-  type EngineRule,
-} from "@/lib/draw-engine";
-import { resetAllEventDraws } from "@/lib/draw-transaction";
+  buildEngineInput,
+  resetAllEventDraws,
+  startNewEdition,
+} from "@/lib/draw-transaction";
 import { EventModel } from "@/models/Event";
 import { FamilyModel } from "@/models/Family";
 import { ParticipantModel } from "@/models/Participant";
@@ -27,6 +27,7 @@ const patchEventSchema = z.object({
       "regenerate_gift_link",
       "regenerate_link",
       "reset_draws",
+      "new_edition",
     ])
     .optional()
     .default("update"),
@@ -79,32 +80,11 @@ export async function GET(
       RestrictionRuleModel.find({ eventId: event._id }).sort({ createdAt: -1 }).lean(),
     ]);
 
-    const engineParticipants: EngineParticipant[] = participants.map((p) => ({
-      id: p._id.toString(),
-      familyId: p.familyId.toString(),
-      name: p.name,
-      hasDrawn: Boolean(p.hasDrawn),
-      drawnParticipantId: p.drawnParticipantId
-        ? p.drawnParticipantId.toString()
-        : null,
-      drawnByParticipantId: p.drawnByParticipantId
-        ? p.drawnByParticipantId.toString()
-        : null,
-    }));
-
-    const engineRules: EngineRule[] = rules.map((r) => ({
-      scope: r.scope,
-      sourceParticipantId: r.sourceParticipantId
-        ? r.sourceParticipantId.toString()
-        : null,
-      sourceFamilyId: r.sourceFamilyId ? r.sourceFamilyId.toString() : null,
-      targetParticipantId: r.targetParticipantId
-        ? r.targetParticipantId.toString()
-        : null,
-      targetFamilyId: r.targetFamilyId ? r.targetFamilyId.toString() : null,
-    }));
-
-    const viability = validateEventViability(engineParticipants, engineRules);
+    const engineInput = buildEngineInput(participants, rules);
+    const viability = validateEventViability(
+      engineInput.participants,
+      engineInput.rules
+    );
 
     return NextResponse.json({
       event: {
@@ -117,6 +97,7 @@ export async function GET(
         maxBudget: event.maxBudget ?? null,
         status: event.status,
         drawSequence: event.drawSequence,
+        edition: event.edition || 1,
         createdAt: event.createdAt,
       },
       families: families.map((f) => ({
@@ -156,6 +137,11 @@ export async function GET(
         description: r.description,
       })),
       viability,
+      // Só contagens: quem tirou quem nunca é exposto ao painel
+      history: {
+        totalEditions: engineInput.totalEditions,
+        relaxedEditions: engineInput.relaxedEditions,
+      },
     });
   } catch (err) {
     return handleApiError(err);
@@ -185,6 +171,11 @@ export async function PATCH(
         ok: true,
         message: "Todos os sorteios da 2ª rodada foram reiniciados (mantendo os presentes).",
       });
+    }
+
+    if (data.action === "new_edition") {
+      const edition = await startNewEdition(eventId);
+      return NextResponse.json({ ok: true, edition });
     }
 
     if (data.action === "set_round") {

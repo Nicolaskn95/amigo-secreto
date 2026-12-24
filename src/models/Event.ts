@@ -47,6 +47,11 @@ const EventSchema = new Schema(
       type: Number,
       default: 0,
     },
+    edition: {
+      type: Number,
+      default: 1,
+      min: 1,
+    },
   },
   { timestamps: true }
 );
@@ -55,13 +60,14 @@ export type EventDoc = InferSchemaType<typeof EventSchema> & {
   _id: mongoose.Types.ObjectId;
 };
 
-// Em modo dev (Hot Reload), garante que novos campos (giftToken, currentRound, maxBudget) sejam recarregados
+// Em modo dev (Hot Reload), garante que novos campos (giftToken, currentRound, maxBudget, edition) sejam recarregados
 const existingEventModel = mongoose.models.Event as Model<EventDoc> | undefined;
 if (
   existingEventModel &&
   (!existingEventModel.schema.path("giftToken") ||
     !existingEventModel.schema.path("currentRound") ||
-    !existingEventModel.schema.path("maxBudget"))
+    !existingEventModel.schema.path("maxBudget") ||
+    !existingEventModel.schema.path("edition"))
 ) {
   mongoose.deleteModel("Event");
 }
